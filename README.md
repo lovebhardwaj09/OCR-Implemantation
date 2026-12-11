@@ -89,7 +89,7 @@ gunicorn main:app -w 2 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000
 
 1. Start the server (see above).
 2. Open your browser to:
-   - **VisionOCR Studio (Web UI):** [http://127.0.0.1:8000/](http://127.0.0.1:8000/) — Drag-and-drop or paste (`Ctrl+V`) an image, toggle dark/light theme, preview bounding-box overlays, click **`✎ Edit`** to open a dedicated full-screen Notepad editor (with **`Save & Back`** / `Ctrl+S` to sync edits back), edit lines inline, and copy or download as **JSON**, **TXT**, or **CSV**.
+   - **VisionOCR Studio (Web UI):** [http://127.0.0.1:8000/](http://127.0.0.1:8000/) — Drag-and-drop or paste (`Ctrl+V`) an image, toggle dark/light theme, preview bounding-box overlays, view the **Structured** tab (auto-parsed `Key-Value` fields & horizontal table rows), click **`✎ Edit`** for the full-screen Notepad editor (**`Save & Back`** / `Ctrl+S`), or download **JSON**, **TXT**, and **CSV**.
    - **Swagger UI:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) — Interactive FastAPI API documentation.
    - **ReDoc:** [http://127.0.0.1:8000/redoc](http://127.0.0.1:8000/redoc)
 3. To test directly in **Swagger UI**:
@@ -139,7 +139,23 @@ Extracts text from an uploaded image and returns clean JSON.
     "height": 768
   },
   "total_lines": 2,
+  "total_rows": 2,
   "full_text": "INVOICE #1042\nTotal: $149.00",
+  "key_values": {
+    "Total": "$149.00"
+  },
+  "rows": [
+    {
+      "row_index": 1,
+      "text": "INVOICE #1042",
+      "cells": ["INVOICE #1042"]
+    },
+    {
+      "row_index": 2,
+      "text": "Total: $149.00",
+      "cells": ["Total: $149.00"]
+    }
+  ],
   "lines": [
     {
       "index": 1,

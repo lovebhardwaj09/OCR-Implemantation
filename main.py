@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -70,6 +71,21 @@ class TextLine(BaseModel):
     )
 
 
+class DocumentRow(BaseModel):
+    """A horizontally grouped row preserving document/table layout."""
+
+    row_index: int = Field(..., description="1-based top-to-bottom row index.", examples=[1])
+    text: str = Field(
+        ...,
+        description="Cells on this row joined with column separators.",
+        examples=["Name of Student: LOVE BHARDWAJ  |  Enrolment No: QU2201406043"],
+    )
+    cells: list[str] = Field(
+        ...,
+        description="Individual column/field chunks ordered left-to-right on this row.",
+    )
+
+
 class OCRResponse(BaseModel):
     """Structured JSON payload returned by the OCR endpoint."""
 
@@ -77,7 +93,16 @@ class OCRResponse(BaseModel):
     filename: str = Field(..., examples=["document.png"])
     image_info: ImageMetadata
     total_lines: int = Field(..., examples=[3])
-    full_text: str = Field(..., examples=["Line 1\nLine 2\nLine 3"])
+    total_rows: int = Field(..., examples=[2])
+    full_text: str = Field(..., examples=["Row 1\nRow 2"])
+    key_values: dict[str, str] = Field(
+        default_factory=dict,
+        description="Automatically parsed Label: Value pairs found in the document.",
+    )
+    rows: list[DocumentRow] = Field(
+        default_factory=list,
+        description="Text grouped by horizontal rows for clean table and form reading.",
+    )
     lines: list[TextLine]
     processing_time_ms: float = Field(..., examples=[124.35])
 
@@ -145,6 +170,22 @@ def decode_image(raw_bytes: bytes, max_bytes: int) -> tuple[Image.Image, ImageMe
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _DetectedBox:
+    """Internal spatial representation of one OCR detection for row reconstruction."""
+
+    box: list[list[int]]
+    text: str
+    confidence: float
+    x_left: float
+    x_right: float
+    y_top: float
+    y_bottom: float
+    y_center: float
+    height: float
+    char_width: float
+
+
 class OCRService:
     """Modular wrapper around RapidOCR using local models in the models/ directory."""
 
@@ -199,48 +240,167 @@ class OCRService:
         raw_result, _ = self._engine(bgr_array)
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
 
-        lines = self._format_lines(
-            raw_result=raw_result,
-            include_boxes=include_boxes,
-            min_confidence=min_confidence,
-        )
-        full_text = "\n".join(line.text for line in lines)
+        detections = self._parse_detections(raw_result, min_confidence=min_confidence)
+        grouped_rows = self._group_into_rows(detections)
+        rows = self._build_document_rows(grouped_rows)
+        key_values = self._extract_key_values(rows)
+        lines = self._format_lines(grouped_rows, include_boxes=include_boxes)
+        full_text = "\n".join(row.text for row in rows)
 
         return OCRResponse(
             success=True,
             filename=filename,
             image_info=metadata,
             total_lines=len(lines),
+            total_rows=len(rows),
             full_text=full_text,
+            key_values=key_values,
+            rows=rows,
             lines=lines,
             processing_time_ms=elapsed_ms,
         )
 
     @staticmethod
-    def _format_lines(
-        raw_result: list[Any] | None,
-        include_boxes: bool,
-        min_confidence: float,
-    ) -> list[TextLine]:
+    def _parse_detections(
+        raw_result: list[Any] | None, min_confidence: float
+    ) -> list[_DetectedBox]:
         if not raw_result:
             return []
 
-        formatted: list[TextLine] = []
+        detections: list[_DetectedBox] = []
         for item in raw_result:
             box, text, score = item[0], str(item[1]).strip(), float(item[2])
             if not text or score < min_confidence:
                 continue
 
-            formatted.append(
-                TextLine(
-                    index=len(formatted) + 1,
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            x_left, x_right = min(xs), max(xs)
+            y_top, y_bottom = min(ys), max(ys)
+            height = max(1.0, y_bottom - y_top)
+            char_width = max(4.0, (x_right - x_left) / max(1, len(text)))
+
+            detections.append(
+                _DetectedBox(
+                    box=[[int(round(p[0])), int(round(p[1]))] for p in box],
                     text=text,
                     confidence=round(score, 4),
-                    bounding_box=[[int(round(x)), int(round(y))] for x, y in box]
-                    if include_boxes
-                    else None,
+                    x_left=x_left,
+                    x_right=x_right,
+                    y_top=y_top,
+                    y_bottom=y_bottom,
+                    y_center=(y_top + y_bottom) / 2.0,
+                    height=height,
+                    char_width=char_width,
                 )
             )
+        return detections
+
+    @staticmethod
+    def _group_into_rows(detections: list[_DetectedBox]) -> list[list[_DetectedBox]]:
+        """Cluster detections that share the same horizontal baseline into rows."""
+        if not detections:
+            return []
+
+        ordered = sorted(detections, key=lambda d: (d.y_center, d.x_left))
+        rows: list[list[_DetectedBox]] = []
+
+        for det in ordered:
+            placed = False
+            for row in reversed(rows):
+                avg_yc = sum(item.y_center for item in row) / len(row)
+                avg_h = sum(item.height for item in row) / len(row)
+                row_top = sum(item.y_top for item in row) / len(row)
+                row_bot = sum(item.y_bottom for item in row) / len(row)
+                overlap = min(det.y_bottom, row_bot) - max(det.y_top, row_top)
+
+                if abs(det.y_center - avg_yc) <= 0.55 * max(det.height, avg_h) and (
+                    overlap > 0.2 * min(det.height, avg_h)
+                ):
+                    row.append(det)
+                    placed = True
+                    break
+
+            if not placed:
+                rows.append([det])
+
+        for row in rows:
+            row.sort(key=lambda d: d.x_left)
+        rows.sort(key=lambda r: sum(d.y_center for d in r) / len(r))
+        return rows
+
+    @staticmethod
+    def _build_document_rows(grouped_rows: list[list[_DetectedBox]]) -> list[DocumentRow]:
+        """Merge close inline tokens and separate distinct horizontal columns into cells."""
+        doc_rows: list[DocumentRow] = []
+        for idx, row in enumerate(grouped_rows, start=1):
+            cells: list[str] = [row[0].text]
+            prev = row[0]
+
+            for curr in row[1:]:
+                gap = curr.x_left - prev.x_right
+                # Keep adjacent words / 'Label: Value' together; split wider column gaps.
+                if gap <= max(prev.height * 1.4, prev.char_width * 2.8):
+                    cells[-1] = f"{cells[-1]} {curr.text}"
+                else:
+                    cells.append(curr.text)
+                prev = curr
+
+            doc_rows.append(
+                DocumentRow(
+                    row_index=idx,
+                    text="  |  ".join(cells),
+                    cells=cells,
+                )
+            )
+        return doc_rows
+
+    @staticmethod
+    def _extract_key_values(rows: list[DocumentRow]) -> dict[str, str]:
+        """Extract clean 'Label: Value' pairs from row cells without false positives."""
+        kv: dict[str, str] = {}
+        for row in rows:
+            cells = row.cells
+            i = 0
+            while i < len(cells):
+                cell = cells[i].strip()
+                # Case 1: 'Label: Value' inside a single cell.
+                if ":" in cell:
+                    left, right = cell.split(":", 1)
+                    key = left.strip(" -|")
+                    val = right.strip()
+                    if (
+                        key
+                        and not key.lower().startswith(("http", "www"))
+                        and not re.fullmatch(r"\d+", key)
+                        and len(key) <= 45
+                    ):
+                        if val:
+                            kv[key] = val
+                        elif i + 1 < len(cells) and ":" not in cells[i + 1]:
+                            # Case 2: 'Label:' in one cell and 'Value' in the next cell.
+                            kv[key] = cells[i + 1].strip()
+                            i += 1
+                i += 1
+        return kv
+
+    @staticmethod
+    def _format_lines(
+        grouped_rows: list[list[_DetectedBox]],
+        include_boxes: bool,
+    ) -> list[TextLine]:
+        """Flatten reading-ordered detections into individual TextLine items."""
+        formatted: list[TextLine] = []
+        for row in grouped_rows:
+            for det in row:
+                formatted.append(
+                    TextLine(
+                        index=len(formatted) + 1,
+                        text=det.text,
+                        confidence=det.confidence,
+                        bounding_box=det.box if include_boxes else None,
+                    )
+                )
         return formatted
 
 
@@ -1020,6 +1180,90 @@ UI_HTML = r"""<!DOCTYPE html>
 
     .btn-edit:disabled { opacity: 0.45; cursor: not-allowed; }
 
+    /* Structured View (Key-Value & Row Table) */
+    .structured-wrap {
+      display: grid;
+      gap: 16px;
+      max-height: 440px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .kv-section-title {
+      font-size: 0.76rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 8px;
+    }
+
+    .kv-card {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .kv-key {
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--accent-2);
+    }
+
+    .kv-val {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .rows-table-wrap {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow-x: auto;
+      background: var(--surface-elevated);
+    }
+
+    .rows-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+
+    .rows-table tr {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .rows-table tr:last-child { border-bottom: none; }
+
+    .rows-table td {
+      padding: 9px 12px;
+      vertical-align: top;
+      color: var(--text-primary);
+      border-right: 1px solid var(--border);
+    }
+
+    .rows-table td:last-child { border-right: none; }
+
+    .rows-table td.row-num {
+      width: 40px;
+      text-align: center;
+      font-weight: 700;
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      background: rgba(99, 102, 241, 0.07);
+    }
+
     /* Fullscreen Notepad Screen */
     .notepad-screen {
       display: none;
@@ -1265,7 +1509,8 @@ UI_HTML = r"""<!DOCTYPE html>
 
         <div class="tabs-bar">
           <div class="tabs" role="tablist">
-            <button class="tab-btn active" data-tab="textTab" type="button">Plain Text</button>
+            <button class="tab-btn active" data-tab="structuredTab" type="button">Structured</button>
+            <button class="tab-btn" data-tab="textTab" type="button">Plain Text</button>
             <button class="tab-btn" data-tab="linesTab" type="button">Lines</button>
             <button class="tab-btn" data-tab="jsonTab" type="button">JSON</button>
           </div>
@@ -1282,16 +1527,19 @@ UI_HTML = r"""<!DOCTYPE html>
         <div id="emptyState" class="empty-state">
           <div>
             <p style="font-weight:600; color:var(--text-primary); margin-bottom:6px;">No OCR results yet</p>
-            <p>Upload an image on the left and click <strong>Extract Text</strong> to edit, inspect, or download extracted text, lines, and JSON.</p>
+            <p>Upload an image on the left and click <strong>Extract Text</strong> to view structured fields, layout-aligned rows, edit in Notepad, or download JSON/TXT/CSV.</p>
           </div>
         </div>
 
         <div id="outputTabs" style="display:none;">
           <div class="edit-hint">
-            <span>You can edit the extracted text or individual lines before copying or downloading.</span>
+            <span>Rows &amp; columns are aligned automatically. Click <strong>✎ Edit</strong> for full-screen Notepad editing.</span>
             <span id="editedPill" class="edited-pill">Edited</span>
           </div>
-          <div id="textTab" class="tab-panel active">
+          <div id="structuredTab" class="tab-panel active">
+            <div id="structuredOutput" class="structured-wrap"></div>
+          </div>
+          <div id="textTab" class="tab-panel">
             <textarea id="plainTextOutput" class="text-output" spellcheck="false" aria-label="Editable extracted text"></textarea>
           </div>
           <div id="linesTab" class="tab-panel">
@@ -1367,6 +1615,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
     const emptyState = document.getElementById("emptyState");
     const outputTabs = document.getElementById("outputTabs");
+    const structuredOutput = document.getElementById("structuredOutput");
     const plainTextOutput = document.getElementById("plainTextOutput");
     const linesOutput = document.getElementById("linesOutput");
     const jsonOutput = document.getElementById("jsonOutput");
@@ -1394,7 +1643,7 @@ UI_HTML = r"""<!DOCTYPE html>
     let selectedFile = null;
     let originalResult = null;
     let lastResult = null;
-    let activeTab = "textTab";
+    let activeTab = "structuredTab";
     let notepadFontSize = 15;
     let notepadWrap = true;
 
@@ -1664,8 +1913,79 @@ UI_HTML = r"""<!DOCTYPE html>
         statConf.textContent = "0%";
       }
 
-      resultBadge.textContent = `${data.image_info.format} • ${data.total_lines} lines`;
+      resultBadge.textContent = `${data.image_info.format} • ${data.total_rows ?? data.total_lines} rows`;
       jsonOutput.innerHTML = highlightJson(data);
+    }
+
+    function renderStructuredView(data) {
+      structuredOutput.innerHTML = "";
+      const kvEntries = Object.entries(data.key_values || {});
+
+      if (kvEntries.length > 0) {
+        const kvBlock = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "kv-section-title";
+        title.textContent = `Detected Fields (${kvEntries.length})`;
+        const grid = document.createElement("div");
+        grid.className = "kv-grid";
+
+        kvEntries.forEach(([k, v]) => {
+          const card = document.createElement("div");
+          card.className = "kv-card";
+          const keyEl = document.createElement("span");
+          keyEl.className = "kv-key";
+          keyEl.textContent = k;
+          const valEl = document.createElement("span");
+          valEl.className = "kv-val";
+          valEl.textContent = v;
+          card.append(keyEl, valEl);
+          grid.appendChild(card);
+        });
+
+        kvBlock.append(title, grid);
+        structuredOutput.appendChild(kvBlock);
+      }
+
+      const rows = data.rows || [];
+      if (rows.length > 0) {
+        const tableBlock = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "kv-section-title";
+        title.textContent = `Document Rows & Table (${rows.length})`;
+
+        const maxCols = Math.max(...rows.map((r) => (r.cells ? r.cells.length : 1)), 1);
+        const wrap = document.createElement("div");
+        wrap.className = "rows-table-wrap";
+        const table = document.createElement("table");
+        table.className = "rows-table";
+
+        rows.forEach((r) => {
+          const tr = document.createElement("tr");
+          const numTd = document.createElement("td");
+          numTd.className = "row-num";
+          numTd.textContent = r.row_index;
+          tr.appendChild(numTd);
+
+          const cells = r.cells && r.cells.length ? r.cells : [r.text];
+          for (let c = 0; c < maxCols; c++) {
+            const td = document.createElement("td");
+            td.textContent = cells[c] ?? "";
+            tr.appendChild(td);
+          }
+          table.appendChild(tr);
+        });
+
+        wrap.appendChild(table);
+        tableBlock.append(title, wrap);
+        structuredOutput.appendChild(tableBlock);
+      }
+
+      if (kvEntries.length === 0 && rows.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "No structured rows detected.";
+        structuredOutput.appendChild(empty);
+      }
     }
 
     function renderLinesList(data) {
@@ -1735,9 +2055,33 @@ UI_HTML = r"""<!DOCTYPE html>
       downloadCsvBtn.disabled = false;
 
       plainTextOutput.value = data.full_text || "";
+      renderStructuredView(data);
       renderLinesList(data);
       updateSummaryAndJson(data);
       if (previewImg.complete) drawBoundingBoxes(data);
+    }
+
+    function parseKeyValuesFromRows(rows) {
+      const kv = {};
+      rows.forEach((row) => {
+        const cells = row.cells || [];
+        for (let i = 0; i < cells.length; i++) {
+          const cell = cells[i].trim();
+          const colonIdx = cell.indexOf(":");
+          if (colonIdx > 0) {
+            const key = cell.slice(0, colonIdx).replace(/^[\s\-|]+|[\s\-|]+$/g, "");
+            const val = cell.slice(colonIdx + 1).trim();
+            if (key && !/^(http|www)/i.test(key) && !/^\d+$/.test(key) && key.length <= 45) {
+              if (val) kv[key] = val;
+              else if (i + 1 < cells.length && !cells[i + 1].includes(":")) {
+                kv[key] = cells[i + 1].trim();
+                i++;
+              }
+            }
+          }
+        }
+      });
+      return kv;
     }
 
     function applyFullTextEdit(newText) {
@@ -1746,6 +2090,17 @@ UI_HTML = r"""<!DOCTYPE html>
       const prevLines = lastResult.lines || [];
 
       lastResult.full_text = newText;
+      lastResult.rows = splitLines.map((rowText, idx) => {
+        const cells = rowText.split(/\s*\|\s*/).map((c) => c.trim()).filter(Boolean);
+        return {
+          row_index: idx + 1,
+          text: rowText,
+          cells: cells.length ? cells : [rowText],
+        };
+      });
+      lastResult.total_rows = lastResult.rows.length;
+      lastResult.key_values = parseKeyValuesFromRows(lastResult.rows);
+
       lastResult.lines = splitLines.map((txt, idx) => {
         const prev = prevLines[idx];
         const item = {
@@ -1759,6 +2114,7 @@ UI_HTML = r"""<!DOCTYPE html>
       lastResult.total_lines = lastResult.lines.length;
       plainTextOutput.value = newText;
       markEdited();
+      renderStructuredView(lastResult);
       renderLinesList(lastResult);
       updateSummaryAndJson(lastResult);
     }
@@ -1901,6 +2257,24 @@ UI_HTML = r"""<!DOCTYPE html>
     downloadCsvBtn.addEventListener("click", () => {
       if (!lastResult) return;
       const escapeCsv = (v) => `"${String(v).replace(/"/g, '""')}"`;
+      const docRows = lastResult.rows || [];
+      if (docRows.length > 0) {
+        const maxCols = Math.max(...docRows.map((r) => (r.cells ? r.cells.length : 1)), 1);
+        const header = ["row", ...Array.from({ length: maxCols }, (_, i) => `col_${i + 1}`)];
+        const csvLines = [header.join(",")];
+        docRows.forEach((r) => {
+          const cells = r.cells && r.cells.length ? r.cells : [r.text];
+          const padded = Array.from({ length: maxCols }, (_, i) => escapeCsv(cells[i] ?? ""));
+          csvLines.push([r.row_index, ...padded].join(","));
+        });
+        triggerDownload(
+          csvLines.join("\n"),
+          `${baseFilename()}_ocr.csv`,
+          "text/csv;charset=utf-8"
+        );
+        return;
+      }
+
       const rows = ["index,text,confidence"];
       (lastResult.lines || []).forEach((l) => {
         rows.push([l.index, escapeCsv(l.text), l.confidence].join(","));
