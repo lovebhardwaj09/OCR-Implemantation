@@ -1707,7 +1707,11 @@ UI_HTML = r"""<!DOCTYPE html>
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
     });
     fileInput.addEventListener("change", () => {
-      if (fileInput.files && fileInput.files[0]) setFile(fileInput.files[0]);
+      if (fileInput.files && fileInput.files[0]) {
+        const chosen = fileInput.files[0];
+        fileInput.value = "";
+        setFile(chosen);
+      }
     });
 
     ["dragenter", "dragover"].forEach((evt) => {
@@ -1739,11 +1743,38 @@ UI_HTML = r"""<!DOCTYPE html>
       }
     });
 
+    function resetOutputPanel(badgeText = "Waiting for image") {
+      originalResult = null;
+      lastResult = null;
+      openEditBtn.disabled = true;
+      copyBtn.disabled = true;
+      resetBtn.disabled = true;
+      downloadJsonBtn.disabled = true;
+      downloadTxtBtn.disabled = true;
+      downloadCsvBtn.disabled = true;
+      editedPill.classList.remove("visible");
+      structuredOutput.innerHTML = "";
+      plainTextOutput.value = "";
+      linesOutput.innerHTML = "";
+      jsonOutput.innerHTML = "";
+      emptyState.style.display = "grid";
+      outputTabs.style.display = "none";
+      statLines.textContent = "—";
+      statConf.textContent = "—";
+      statTime.textContent = "—";
+      statRes.textContent = "—";
+      resultBadge.textContent = badgeText;
+    }
+
+    previewImg.addEventListener("load", () => {
+      if (lastResult) drawBoundingBoxes(lastResult);
+    });
+
     function setFile(file) {
       hideError();
       selectedFile = file;
-      lastResult = null;
       clearCanvas();
+      resetOutputPanel("Ready to extract");
 
       const reader = new FileReader();
       reader.onload = (ev) => {
@@ -1755,33 +1786,17 @@ UI_HTML = r"""<!DOCTYPE html>
       previewName.textContent = file.name || "pasted-image.png";
       previewSize.textContent = `${(file.size / 1024).toFixed(1)} KB`;
       extractBtn.disabled = false;
-      resultBadge.textContent = "Ready to extract";
     }
 
     clearBtn.addEventListener("click", () => {
       selectedFile = null;
-      originalResult = null;
-      lastResult = null;
       fileInput.value = "";
       previewImg.src = "";
       previewWrap.classList.remove("visible");
       extractBtn.disabled = true;
-      openEditBtn.disabled = true;
-      copyBtn.disabled = true;
-      resetBtn.disabled = true;
-      downloadJsonBtn.disabled = true;
-      downloadTxtBtn.disabled = true;
-      downloadCsvBtn.disabled = true;
-      editedPill.classList.remove("visible");
-      emptyState.style.display = "grid";
-      outputTabs.style.display = "none";
-      statLines.textContent = "—";
-      statConf.textContent = "—";
-      statTime.textContent = "—";
-      statRes.textContent = "—";
-      resultBadge.textContent = "Waiting for image";
       clearCanvas();
       hideError();
+      resetOutputPanel("Waiting for image");
     });
 
     function showError(msg) {
@@ -1863,6 +1878,8 @@ UI_HTML = r"""<!DOCTYPE html>
     extractBtn.addEventListener("click", async () => {
       if (!selectedFile) return;
       hideError();
+      clearCanvas();
+      resetOutputPanel("Extracting...");
       extractBtn.disabled = true;
       extractBtn.innerHTML = '<span class="spinner"></span> Extracting text...';
 
